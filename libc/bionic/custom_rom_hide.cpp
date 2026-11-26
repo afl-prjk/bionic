@@ -98,11 +98,11 @@ static const PrefixEntry kRomArtifactPrefixes[] = {
     PE("org.lineageos."),
     PE("org.libremobileos."),
     PE("com.crdroid."),
+    PE("com.afterlife."),
     PE("lineage-sdk"),
     PE("lineagesettings"),
     PE("co.aospa."),
     PE("com.android.axion."),
-    PE("org.lunaris."),
     PE("org.omnirom."),
     PE("org.protonaosp."),
     { nullptr, 0 }
@@ -111,6 +111,8 @@ static const PrefixEntry kRomArtifactPrefixes[] = {
 static const PrefixEntry kProcFilterKeywords[] = {
     PE("lineage"), PE("Lineage"), PE("evolution"), PE("Evolution"), PE("crdroid"),
     PE("omnirom"), PE("aospa"), PE("CrDroid"),
+    PE("afterlife"), PE("AfterLife"), PE("Afterlife"),
+    PE("lunaris"), PE("Lunaris"), PE("duck_rkp"), PE("duckrkp"),
     { nullptr, 0 }
 };
 
@@ -127,6 +129,10 @@ static const PrefixEntry kConfigDirs[] = {
     PE("/product/etc/sysconfig"),
     PE("/system/etc/vintf"),        PE("/system_ext/etc/vintf"),
     PE("/product/etc/vintf"),       PE("/vendor/etc/vintf"),
+    PE("/odm/etc/vintf"),
+    PE("/system/etc/vintf/manifest"),     PE("/system_ext/etc/vintf/manifest"),
+    PE("/product/etc/vintf/manifest"),    PE("/vendor/etc/vintf/manifest"),
+    PE("/odm/etc/vintf/manifest"),
     { nullptr, 0 }
 };
 
@@ -524,6 +530,16 @@ static bool is_rom_path(const char* path) {
 
     if (is_blocked_dir(clean)) return true;
     if (is_rom_framework_artifact(clean)) return true;
+    const char* slash = strrchr(clean, '/');
+    if (slash && slash > clean) {
+        char parent[384];
+        size_t plen = static_cast<size_t>(slash - clean);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, clean, plen);
+            parent[plen] = '\0';
+            if (dir_is_config(parent) && name_has_rom_keyword(slash + 1)) return true;
+        }
+    }
     return false;
 }
 
@@ -1084,7 +1100,9 @@ static const char* const kVintfFilterPaths[] = {
 };
 
 static const char* const kVintfFilterKeywords[] = {
-    "lineage", "Lineage", "evolution", "Evolution", nullptr
+    "lineage", "Lineage", "evolution", "Evolution",
+    "afterlife", "AfterLife", "Afterlife",
+    "lunaris", "Lunaris", "duck_rkp", "duckrkp", nullptr
 };
 #endif
 
@@ -1103,27 +1121,80 @@ int custom_rom_hide_filter_vintf(const char* path) {
     }
     if (!match) { errno = saved_errno; return -1; }
 
-    struct VintfCtx {
-        int skip_depth;
-    } ctx = {};
-    int mem_fd = filter_file_with(path, [](const char* line, void* raw_ctx) {
-        VintfCtx* ctx = static_cast<VintfCtx*>(raw_ctx);
-        bool keyword_hit = line_contains_any(line, kVintfFilterKeywords);
-        bool opens_block = strstr(line, "<hal") != nullptr || strstr(line, "<interface") != nullptr;
-        bool closes_block = strstr(line, "</hal>") != nullptr || strstr(line, "</interface>") != nullptr;
+    size_t file_size = 0;
+    char* content = read_file_raw(path, &file_size);
+    if (!content) { errno = saved_errno; return -1; }
 
-        if (ctx->skip_depth > 0) {
-            if (opens_block) ctx->skip_depth++;
-            if (closes_block) ctx->skip_depth--;
-            return true;
+    int mem_fd = create_encoded_memfd(path);
+    if (mem_fd < 0) {
+        free(content);
+        errno = saved_errno;
+        return -1;
+    }
+
+    bool ok = true;
+    char* pos = content;
+    char* end = content + file_size;
+    char* hal_start = nullptr;
+    int hal_depth = 0;
+    bool hal_drop = false;
+
+    while (pos < end) {
+        char* eol = static_cast<char*>(memchr(pos, '\n', end - pos));
+        size_t line_len = eol ? static_cast<size_t>(eol - pos + 1)
+                              : static_cast<size_t>(end - pos);
+        char saved = pos[line_len];
+        pos[line_len] = '\0';
+
+        bool keyword_hit = line_contains_any(pos, kVintfFilterKeywords);
+        bool opens_hal = strstr(pos, "<hal ") != nullptr || strstr(pos, "<hal>") != nullptr;
+        bool closes_hal = strstr(pos, "</hal>") != nullptr;
+
+        if (hal_depth == 0) {
+            if (opens_hal && !closes_hal) {
+                hal_start = pos;
+                hal_depth = 1;
+                hal_drop = keyword_hit;
+                pos[line_len] = saved;
+            } else {
+                pos[line_len] = saved;
+                if (!keyword_hit && !raw_write_all(mem_fd, pos, line_len)) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            if (opens_hal && !closes_hal) hal_depth++;
+            if (keyword_hit) hal_drop = true;
+            if (closes_hal) {
+                hal_depth--;
+                pos[line_len] = saved;
+                if (hal_depth == 0) {
+                    if (!hal_drop) {
+                        size_t block_len = static_cast<size_t>((pos + line_len) - hal_start);
+                        if (!raw_write_all(mem_fd, hal_start, block_len)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    hal_start = nullptr;
+                    hal_drop = false;
+                }
+            } else {
+                pos[line_len] = saved;
+            }
         }
-        if (keyword_hit) {
-            if (opens_block && !closes_block) ctx->skip_depth = 1;
-            return true;
+        pos += line_len;
+    }
+
+    if (ok && hal_depth != 0 && hal_start != nullptr && !hal_drop) {
+        if (!raw_write_all(mem_fd, hal_start, static_cast<size_t>(end - hal_start))) {
+            ok = false;
         }
-        return false;
-    }, write_line_raw, &ctx);
-    if (mem_fd >= 0 && ctx.skip_depth != 0) {
+    }
+
+    free(content);
+    if (!ok || raw_lseek(mem_fd, 0, SEEK_SET) < 0) {
         custom_rom_hide_unregister_fd(mem_fd);
         raw_close(mem_fd);
         errno = saved_errno;
@@ -1141,6 +1212,19 @@ static const char* const kSpoofedEmptyProps[] = {
     "init.svc.adb_root", "service.adb.root", nullptr
 };
 
+static bool is_spoofed_empty_prop(const char* name) {
+    if (strncmp(name, "ro.afterlife.", 13) == 0 ||
+        strncmp(name, "ro.lunaris.", 11) == 0 ||
+        strncmp(name, "ro.lineage.", 11) == 0 ||
+        strncmp(name, "ro.evolution.", 13) == 0) {
+        return true;
+    }
+    for (const char* const* p = kSpoofedEmptyProps; *p; ++p) {
+        if (strcmp(name, *p) == 0) return true;
+    }
+    return false;
+}
+
 struct PropOverride { const char* name; const char* value; };
 static const PropOverride kSpoofedValueProps[] = {
     {"ro.debuggable", "0"},
@@ -1148,8 +1232,23 @@ static const PropOverride kSpoofedValueProps[] = {
     {"ro.build.tags", "release-keys"},
     {"ro.system.build.type", "user"},
     {"ro.system.build.tags", "release-keys"},
+    {"ro.system_ext.build.type", "user"},
+    {"ro.system_ext.build.tags", "release-keys"},
+    {"ro.product.build.type", "user"},
+    {"ro.product.build.tags", "release-keys"},
+    {"ro.odm.build.type", "user"},
+    {"ro.odm.build.tags", "release-keys"},
+    {"ro.bootimage.build.type", "user"},
+    {"ro.bootimage.build.tags", "release-keys"},
     {"ro.vendor.build.type", "user"},
     {"ro.vendor.build.tags", "release-keys"},
+    {"ro.vendor_dlkm.build.type", "user"},
+    {"ro.vendor_dlkm.build.tags", "release-keys"},
+    {"ro.odm_dlkm.build.type", "user"},
+    {"ro.odm_dlkm.build.tags", "release-keys"},
+    {"ro.system_dlkm.build.type", "user"},
+    {"ro.system_dlkm.build.tags", "release-keys"},
+    {"ro.build.flavor", "joyeuse_global-user"},
     {"ro.secure", "1"},
     {"ro.adb.secure", "1"},
     // Boot state as stock reports it on a locked device, matching the cmdline
@@ -1329,11 +1428,14 @@ bool custom_rom_hide_should_spoof_prop(const char* name, char* value) {
     if (reinterpret_cast<uintptr_t>(value) < 0x1000000) return false;
     if (!is_app_process()) return false;
     if (is_hidden_staging_prop(name)) { value[0] = '\0'; return true; }
-    for (const char* const* p = kSpoofedEmptyProps; *p; ++p) {
-        if (strcmp(name, *p) == 0) { value[0] = '\0'; return true; }
+    if (is_spoofed_empty_prop(name)) { value[0] = '\0'; return true; }
+    if (strncmp(name, PIF_STAGING_PROP_PREFIX, sizeof(PIF_STAGING_PROP_PREFIX) - 1) == 0) {
+        return false;
     }
-    for (const PropOverride* o = kSpoofedValueProps; o->name; ++o) {
-        if (strcmp(name, o->name) == 0) { strcpy(value, o->value); return true; }
+    char override_buf[PROP_VALUE_MAX];
+    if (const char* ov = custom_rom_hide_get_prop_override(name, override_buf)) {
+        strcpy(value, ov);
+        return true;
     }
     return false;
 }
@@ -1342,9 +1444,7 @@ bool custom_rom_hide_should_hide_prop(const char* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return false;
     if (!is_app_process()) return false;
     if (is_hidden_staging_prop(name)) return true;
-    for (const char* const* p = kSpoofedEmptyProps; *p; ++p) {
-        if (strcmp(name, *p) == 0) return true;
-    }
+    if (is_spoofed_empty_prop(name)) return true;
     return false;
 }
 
@@ -1357,29 +1457,31 @@ const char* custom_rom_hide_get_prop_override(const char* name, char* buffer) {
     if (droidguard) {
         if (const char* v = find_custom_prop_override(name, buffer, false)) return v;
     }
-    for (const PropOverride* o = kSpoofedValueProps; o->name; ++o) {
-        if (strcmp(name, o->name) == 0) return o->value;
-    }
     for (const DynamicPropOverride* o = kDynamicProductProps; o->name; ++o) {
         if (strcmp(name, o->name) == 0) {
-            if (!droidguard) return nullptr;
-            // This code is also linked into the loader, which cannot contain ELF TLS.
-            // The caller owns a PROP_VALUE_MAX buffer for the duration of the read.
-            int len = __system_property_get(o->staging_name, buffer);
-            if (len > 0) return buffer;
-            return nullptr; // staging prop unset — leave the real value alone
+            if (droidguard) {
+                // This code is also linked into the loader, which cannot contain ELF TLS.
+                // The caller owns a PROP_VALUE_MAX buffer for the duration of the read.
+                int len = __system_property_get(o->staging_name, buffer);
+                if (len > 0) return buffer;
+            }
+            break; // fall through so kSpoofedValueProps can still override non-DroidGuard
         }
     }
     if (const char* staging = find_product_partition_staging(name)) {
-        if (!droidguard) return nullptr;
-        int len = __system_property_get(staging, buffer);
-        if (len > 0) return buffer;
-        return nullptr;
+        if (droidguard) {
+            int len = __system_property_get(staging, buffer);
+            if (len > 0) return buffer;
+        }
     }
     if (const DynamicSuffixOverride* o = find_dynamic_suffix_override(name)) {
-        if (!droidguard) return nullptr;
-        int len = __system_property_get(o->staging_name, buffer);
-        if (len > 0) return buffer;
+        if (droidguard) {
+            int len = __system_property_get(o->staging_name, buffer);
+            if (len > 0) return buffer;
+        }
+    }
+    for (const PropOverride* o = kSpoofedValueProps; o->name; ++o) {
+        if (strcmp(name, o->name) == 0) return o->value;
     }
     for (const PropOverride* o = kDroidGuardValueProps; o->name; ++o) {
         if (strcmp(name, o->name) == 0) {
